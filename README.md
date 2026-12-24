@@ -1,337 +1,348 @@
-# SDN-Based IoT Intrusion Detection & Auto-Mitigation System
+# Technical Documentation — Observability Layer for the SDN IoT IDS
 
-An end-to-end Software-Defined Networking (SDN) Intrusion Detection and Automated Mitigation testbed for segmented enterprise/IoT networks, built with **Mininet**, **Open vSwitch (OpenFlow 1.3)**, **Ryu**, and **scikit-learn**.
-
-## Project Overview
-
-This project integrates real-time OpenFlow 1.3 flow telemetry with a hybrid detection engine in the SDN control plane:
-
-- **Live OpenFlow 1.3 Flow Statistics Polling:** The Ryu controller (`ryu_ids_controller.py`) installs L3/L4-aware IPv4 forwarding rules (`priority=1`, `idle_timeout=20s`, `hard_timeout=60s`) and polls every connected switch every **3 seconds** via `OFPFlowStatsRequest`.
-- **Multi-Class Machine Learning Classification:** Extracts a 7-feature vector per active flow (`packet_count`, `byte_count`, `duration_sec`, `packets_per_sec`, `bytes_per_sec`, `protocol`, `dst_port`) and classifies traffic into 5 classes: **`BruteForce`**, **`DDoS`**, **`DoS`**, **`Normal`**, and **`Probe`** using a trained scikit-learn pipeline (`models/best_sdn_ids.joblib`).
-- **Hybrid Stealth Scan Detection (`Probe`):** Aggregates distinct `tcp_dst` / `udp_dst` destination ports per `(ipv4_src, ipv4_dst)` pair within each `EventOFPFlowStatsReply` batch. Any source hitting `>= 15` unique destination ports is flagged as `Probe` in `< 1 ms`, catching low-packet `nmap -sS` scans without weakening the micro-flow guard.
-- **False-Positive Safeguards & Selective Auto-Mitigation:**
-  - Ignores micro-flows (`packet_count < 10`) during per-flow ML inference so brief TCP handshakes and server replies do not trigger false alerts.
-  - Protects the core server `srv1` (`10.0.0.5`) from self-blocking on reply traffic unless it initiates a high-rate flood (`packets_per_sec > 50`).
-  - Installs **pair-specific** high-priority `OFPFlowMod` `DROP` rules (`priority=100`, `idle_timeout=30s`, empty instructions list) matching both `ipv4_src` and `ipv4_dst`, isolating attackers at the edge/core switches while legitimate hosts continue uninterrupted.
-- **Prometheus Metrics Collection & Grafana Visualization:** An in-process exporter (`metrics_exporter.py`, `:9101/metrics`) publishes the collected OpenFlow telemetry — the exact 7 features fed to the model — plus per-class predictions, detections, mitigation and latency metrics. A Docker Compose stack (`monitoring/`) runs Prometheus and a pre-provisioned Grafana dashboard.
+**Component:** Prometheus metrics collection + Grafana visualization
+**Project:** SDN-based IoT intrusion detection and auto-mitigation (Ryu + OpenFlow 1.3 + Mininet)
+**Document version:** 1.0 — 24 December 2026
+**Scope:** the observability work added on top of the existing controller, ML model and testbed. It covers what is collected, how it is normalized, how it is scraped, what is displayed, how it was verified, and what its limits are.
 
 ---
 
-## Architecture & Topology
+## 1. Objective
 
-![SDN-Based IoT Intrusion Detection and Mitigation System Architecture](assets/architecture.jpeg)
+The IDS originally emitted its telemetry only as console lines (`[IDS ALERT]`, `[IDS MONITOR]`, `[MITIGATION]`). That is enough to prove detection works once, but not enough to observe a system over time: no history, no aggregation, no way to compare a flow's rate against the detection threshold, and no shared view.
 
-### Control Plane (`ryu_ids_controller.py`)
-- **Controller Endpoint:** `127.0.0.1:6653` (OpenFlow 1.3).
-- **Flow Polling:** Background Ryu `hub` thread sends `OFPFlowStatsRequest` to all registered datapaths (`s1`, `s2`, `s3`) every **3 seconds**.
-- **Inference & Mitigation:** Runs ML inference + multi-port `Probe` aggregation; on attack detection, logs `[IDS ALERT]` with latency and immediately pushes a `priority=100` `DROP` rule (`idle_timeout=30s`) matching `(ipv4_src, ipv4_dst)`. When benign traffic is observed, logs `[IDS MONITOR] dpid=... | Normal flows=... | Active blocks=...`.
-- **Observability:** Serves Prometheus metrics on `0.0.0.0:9101` (`metrics_exporter.py`) for the `sdn_ids_*` series described in [Monitoring](#monitoring-with-prometheus--grafana).
+This work adds a measurement layer with three goals:
 
-### Data Plane (`topology.py`)
-A **loop-free 3-switch hierarchical tree** rooted at `s1` (`s2 <-> s1 <-> s3`, with no `s2 <-> s3` cross-link), verified automatically by `verify_loop_free()`. All switches run `OVSSwitch` with `protocols='OpenFlow13'`:
+| Goal | Implementation |
+| :-- | :-- |
+| **Collect** the data plane telemetry already gathered by the controller | Per-flow gauges for the 7 model features, per-switch counters/gauges |
+| **Normalize** it into a stable, typed metric contract | Fixed `sdn_ids_*` names, label schema, units and Prometheus types (counter/gauge/histogram) |
+| **Visualize** detections and their effects | Provisioned Grafana dashboard (12 panels) + PromQL views in Prometheus |
 
-| Switch | Zone / Role | Uplink | Connected Hosts | IP Address | MAC Address |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **`s1`** | Core Switch | — | `srv1` (Target Server: HTTP `:8000`, MQTT `:1883`) | `10.0.0.5/24` | `00:00:00:00:00:05` |
-| **`s2`** | User / Attacker LAN | `s1` | `h1` (Legitimate User 1) | `10.0.0.1/24` | `00:00:00:00:00:01` |
-| **`s2`** | User / Attacker LAN | `s1` | `h2` (Legitimate User 2 / Secondary DDoS Node) | `10.0.0.2/24` | `00:00:00:00:00:02` |
-| **`s2`** | User / Attacker LAN | `s1` | `att1` (Attacker Host) | `10.0.0.6/24` | `00:00:00:00:00:06` |
-| **`s3`** | IoT Zone | `s1` | `iot1` (Simulated IoT Device 1) | `10.0.0.3/24` | `00:00:00:00:00:03` |
-| **`s3`** | IoT Zone | `s1` | `iot2` (Simulated IoT Device 2) | `10.0.0.4/24` | `00:00:00:00:00:04` |
+A deliberate constraint: **no duplication of instrumentation**. The exporter reads the same values the ML pipeline consumes, so the dashboard is a view of the detection input, not a parallel estimate of it.
 
-### Repository Structure
+---
+
+## 2. Architecture
 
 ```text
-sdn-ids-project/
-├── assets/
-│   └── architecture.jpeg        # Control-plane & 3-switch data-plane architecture diagram
-├── data/
-│   └── sdn_flows.csv            # 15,000-row 7-feature SDN/IoT flow dataset (InSDN-compatible)
-├── models/
-│   ├── best_sdn_ids.joblib      # Pre-trained Random Forest IDS pipeline (scikit-learn 1.6.1)
-│   └── label_encoder.joblib     # Canonical 5-class LabelEncoder mapping
-├── ryu_ids_controller.py        # Ryu OpenFlow 1.3 controller + hybrid ML/Probe IDS + auto-blocker
-├── metrics_exporter.py          # Prometheus exporter embedded in the controller (:9101/metrics)
-├── topology.py                  # Loop-free 3-switch hierarchical Mininet OpenFlow 1.3 testbed
-├── train_model.py               # InSDN loader / synthetic generator + 4-model ML benchmark
-├── traffic_sim.py               # Server listeners + benign & throttled attack traffic simulator
-├── monitoring/
-│   ├── docker-compose.yml       # Prometheus + Grafana stack
-│   ├── prometheus/prometheus.yml
-│   └── grafana/
-│       ├── provisioning/        # Datasource + dashboard provider (auto-loaded)
-│       └── dashboards/sdn-ids.json
-├── requirements.txt             # Python 3.9 dependencies for ./venv
-├── .gitignore
-└── README.md
+┌──────────────────────────────────────────────┐
+│ Mininet testbed (s1, s2, s3 — OpenFlow 1.3)  │
+│  h1/h2/att1 ──► srv1 10.0.0.5                │
+└───────────────────┬──────────────────────────┘
+                    │ OFPFlowStatsReply every 3 s
+┌───────────────────▼──────────────────────────┐
+│ ryu_ids_controller.py (Ryu 4.34)             │
+│  ├─ flow stats → 7 features → ML predict     │
+│  ├─ Probe aggregation (unique dst ports)     │
+│  ├─ mitigation: priority=100 DROP (30 s idle)│
+│  └─ metrics_exporter.py  (:9101/metrics)     │
+└───────────────────┬──────────────────────────┘
+                    │ HTTP pull, scrape_interval: 2 s
+┌───────────────────▼──────────────────────────┐
+│ Prometheus v2.55.1 (:9090, retention 7 d)    │
+└───────────────────┬──────────────────────────┘
+                    │ PromQL datasource (uid: prometheus)
+┌───────────────────▼──────────────────────────┐
+│ Grafana 11.3.0 (:3000)                       │
+│  folder "SDN IDS" → dashboard sdn-ids-overview│
+└──────────────────────────────────────────────┘
 ```
 
-### 7-Feature Schema (1:1 Alignment Between Training & Ryu OpenFlow Stats)
+### 2.1 Components
 
-| # | Feature | OpenFlow 1.3 Derivation |
-| :-: | :--- | :--- |
-| 1 | `packet_count` | `float(stat.packet_count)` |
-| 2 | `byte_count` | `float(stat.byte_count)` |
-| 3 | `duration_sec` | `max(stat.duration_sec + stat.duration_nsec / 1e9, 0.001)` |
-| 4 | `packets_per_sec` | `packet_count / duration_sec` |
-| 5 | `bytes_per_sec` | `byte_count / duration_sec` |
-| 6 | `protocol` | `stat.match["ip_proto"]` (`ICMP=1`, `TCP=6`, `UDP=17`) |
-| 7 | `dst_port` | `stat.match.get("tcp_dst", stat.match.get("udp_dst", 0))` |
+| Component | Location | Role |
+| :-- | :-- | :-- |
+| Exporter | `metrics_exporter.py` (177 lines) | Registers the metric families, serves `/metrics`, cleans up stale flow series |
+| Instrumentation | `ryu_ids_controller.py` (+54 lines) | Calls the exporter at the exact points where telemetry, predictions and mitigations happen |
+| Prometheus | `monitoring/prometheus/prometheus.yml` | Pulls the exporter every 2 s, stores 7 days, attaches `component`/`testbed` labels |
+| Grafana | `monitoring/grafana/*` | Datasource + dashboard provisioning, dashboard JSON |
+| Stack definition | `monitoring/docker-compose.yml` | Pinned images, ports, named volumes, `host.docker.internal` mapping |
+
+### 2.2 Ports
+
+| Port | Service | Binding |
+| :-- | :-- | :-- |
+| `9101` | Ryu exporter | `0.0.0.0` (must be reachable from the Docker bridge) |
+| `9090` | Prometheus | `127.0.0.1:9090` via compose port mapping |
+| `3000` | Grafana | `127.0.0.1:3000`, credentials `admin` / `admin` |
+| `6653` | OpenFlow controller | unchanged, not part of this work |
+
+`9101` was chosen because `8000` is already bound by `traffic_sim.py server`, which runs inside the `srv1` namespace.
 
 ---
 
-## Prerequisites & Installation
+## 3. Design decisions
 
-### 1. OS & System Packages
-Tested on **Kali Linux** and **Ubuntu (22.04 / 24.04)** with Python 3.9+:
+1. **In-process exporter instead of a sidecar/Pushgateway.**
+   The controller already holds every value (features, predictions, latencies). A separate process would need IPC or duplication, and a push model would add another failure point. With a pull model, Prometheus itself tells us whether the control plane is alive (`up`) — a free liveness probe for the controller.
 
-```bash
-sudo apt update
-sudo apt install -y mininet openvswitch-switch hping3 nmap
-```
+2. **A dedicated module, not inline metrics.**
+   `metrics_exporter.py` owns the registry, names, units and docstrings; the controller only calls semantic helpers (`record_flow_features`, `record_poll`). This keeps the detection logic readable and lets the metric contract be reviewed in one place.
 
-### 2. Isolated Python 3.9 Virtual Environment (`./venv`)
-Upstream `ryu==4.34` requires **Python 3.9** with `eventlet==0.30.2` and `greenlet==2.0.2`. Create `./venv` using either `uv` (recommended on Kali/Ubuntu systems with newer system Python) or `python3.9`:
+3. **Expose the 7 model features as gauges, keyed by `(src_ip, dst_ip, feature)`.**
+   This normalizes the data plane into exactly the model's input space, so a dashboard panel and the ML decision are guaranteed to describe the same numbers. Rate features are computed once (in the controller) and published as values — Prometheus does not recompute pps/bps, avoiding two slightly different definitions.
 
-**Option A — Using `uv` (recommended):**
-```bash
-git clone https://github.com/medamine-2003/sdn-ids-iot-mitigation.git
-cd sdn-ids-iot-mitigation
+4. **Bounded cardinality with explicit cleanup.**
+   Per-flow series would otherwise accumulate forever after flows expire. The controller tracks the pairs it metered in the last poll per datapath and calls `clear_flow_features()` for the difference, so Grafana shows only live flow pairs.
 
-uv venv --python 3.9 venv
-uv pip install --python ./venv/bin/python -r requirements.txt
-```
+5. **`docker run`-independent WSGI server (important compatibility detail).**
+   `prometheus_client.start_http_server()` calls `socket.getaddrinfo(..., type=socket.SOCK_STREAM)`. Ryu monkey-patches sockets through eventlet, whose `getaddrinfo` does not accept the `type` keyword, so the standard helper crashes with `TypeError: getaddrinfo() got an unexpected keyword argument 'type'`. The exporter therefore serves `make_wsgi_app()` from a plain threaded `wsgiref` server (`_ThreadingWSGIServer`, `daemon_threads=True`), started in a daemon thread. This is version-independent and keeps a slow scrape from blocking the controller.
 
-**Option B — Using `python3.9`:**
-```bash
-python3.9 -m venv venv
-./venv/bin/pip install --upgrade pip
-./venv/bin/pip install -r requirements.txt
-```
+6. **Configuration as code for Grafana.**
+   Datasource and dashboard are provisioned from files mounted read-only, so a fresh clone reproduces the exact same view with no manual clicks; the dashboard remains editable in the UI for exploration.
 
-> **Dual-Python Execution Model:**
-> - **Ryu Controller, ML Training, and Traffic Simulator** run inside the isolated Python 3.9 virtual environment (`sudo ./venv/bin/ryu-manager ryu_ids_controller.py`, `./venv/bin/python train_model.py`, `./venv/bin/python traffic_sim.py`).
-> - **Mininet Topology** runs via the **system** `python3` (`sudo python3 topology.py`) where the APT `mininet` package is installed.
-
-### 3. (Optional) Docker for the Monitoring Stack
-Prometheus and Grafana run as containers:
-
-```bash
-sudo apt install -y docker.io docker-compose-v2
-sudo systemctl enable --now docker
-sudo usermod -aG docker $USER   # log out/in, or prefix the commands below with sudo
-```
-
-### 4. (Optional) Retrain the ML Model
-Pre-trained artifacts (`models/best_sdn_ids.joblib` and `models/label_encoder.joblib`) are already included. To retrain—or train on real **InSDN** CSV files by dropping them into `data/`—run:
-
-```bash
-./venv/bin/python train_model.py
-```
+7. **2 s scrape interval against a 3 s poll.**
+   Each poll batch is sampled at least once, and the exporter endpoint itself is cheap (~3 ms), so the dashboard follows the controller's own cadence instead of smoothing it away.
 
 ---
 
-## Step-by-Step Deployment Guide
+## 4. Metric contract
 
-Run all commands from the repository root directory.
+All series share the prefix `sdn_ids_` and the target labels `job="sdn-ids-ryu"`, `component="ryu-controller"`, `testbed="mininet-3switch"`, `instance="host.docker.internal:9101"`.
 
-### 1. Reset Mininet & Start Open vSwitch
-```bash
-sudo mn -c && sudo systemctl start openvswitch-switch
+### 4.1 Families
+
+| Metric | Type | Labels | Semantics |
+| :-- | :-- | :-- | :-- |
+| `sdn_ids_flow_feature` | gauge | `src_ip`, `dst_ip`, `feature` | Latest value of each of the 7 model features for a flow pair: `packet_count`, `byte_count`, `duration_sec`, `packets_per_second`, `bytes_per_second`, `protocol`, `dst_port`. Removed when the pair disappears from flow stats. |
+| `sdn_ids_flows_evaluated` | gauge | `switch` | IPv4 flows inspected in the **last** poll, per datapath (set, not accumulated). |
+| `sdn_ids_poll_duration_seconds` | histogram | — | Wall time to process one `EventOFPFlowStatsReply` batch (buckets 0.5 ms → 1 s). |
+| `sdn_ids_predictions_total` | counter | `result` | ML classifications emitted, per class (`Normal`, `DoS`, `DDoS`, `Probe`, `BruteForce`). Incremented per flow **per poll**. |
+| `sdn_ids_alerts_total` | counter | `attack` | Confirmed attacks that actually triggered a mitigation. One increment per blocked pair (Probe included). |
+| `sdn_ids_inference_latency_seconds` | histogram | — | Single `model.predict()` call latency (buckets 0.1 ms → 50 ms). |
+| `sdn_ids_protected_server_skips_total` | counter | — | `srv1` reply flows deliberately **not** blocked (false-positive guard). |
+| `sdn_ids_mitigations_total` | counter | `switch` | `priority=100` DROP rules installed, per switch. |
+| `sdn_ids_active_blocks` | gauge | `switch` | `(ipv4_src, ipv4_dst)` pairs blocked at the end of the last poll. |
+| `sdn_ids_connected_switches` | gauge | — | Datapaths registered with the controller (3 with the full topology). |
+
+The registry also exposes the default Python/process collectors (`python_gc_*`, `process_cpu_seconds_total`, …), which is why `/metrics` returns more families than the table above.
+
+### 4.2 Label schema notes
+
+- `switch` uses zero-padded 16-hex-digit dpids (`0000000000000001`), identical to the `[IDS ALERT] ... dpid=` format, so log lines and dashboard legends can be matched by eye.
+- `src_ip`/`dst_ip` are the mitigation key: the DROP rule itself matches `(ipv4_src, ipv4_dst)`. If several concurrent flows share a pair (e.g. different destination ports), the pair's gauge holds the most recent observation — consistent with mitigation granularity.
+- Cardinality is proportional to active flow pairs × 7, plus 3 switches; measured 93 series during an attack run (§7.4).
+
+---
+
+## 5. Implementation
+
+### 5.1 Exporter (`metrics_exporter.py`)
+
+- `FEATURE_NAMES` is the single source of truth for the 7 features, mirroring `train_model.py`'s `FEATURE_COLUMNS`.
+- `record_flow_features()` sets the 7 gauges for a pair; `clear_flow_features()` removes them, tolerating already-removed series (`KeyError`).
+- `record_poll()` sets `flows_evaluated`/`active_blocks` for a switch and observes the batch duration.
+- `start_exporter()` resolves `SDN_IDS_METRICS_ADDR` / `SDN_IDS_METRICS_PORT`, starts the threaded WSGI server, and returns the bound `(addr, port)` so the controller can log where it listens.
+
+```python
+server = make_server(
+    bind_addr, bind_port, make_wsgi_app(),
+    server_class=_ThreadingWSGIServer, handler_class=_QuietRequestHandler,
+)
+threading.Thread(target=server.serve_forever, name="prometheus-exporter", daemon=True).start()
 ```
 
-### 2. Launch the Ryu IDS Controller (**Terminal 1**)
+### 5.2 Controller hooks (`ryu_ids_controller.py`)
+
+| Hook | Instrumentation |
+| :-- | :-- |
+| `__init__` | `self._metered_pairs` bookkeeping per dpid; `start_exporter()` + log line |
+| `_state_change_handler` | `CONNECTED_SWITCHES.set(len(self.datapaths))` on connect **and** disconnect |
+| `add_flow` (mitigation path) | `MITIGATIONS.labels(switch=...).inc()` after `send_msg` |
+| `_flow_stats_reply_handler` — Probe branch | `ALERTS.labels(attack="Probe").inc()` |
+| `_flow_stats_reply_handler` — per flow | `record_flow_features(...)` before inference, so the dashboard shows the exact vector being classified |
+| `_flow_stats_reply_handler` — per prediction | `INFERENCE_LATENCY.observe()` and `PREDICTIONS.labels(result=...).inc()` |
+| `_flow_stats_reply_handler` — protected server skip | `PROTECTED_SERVER_SKIPS.inc()` |
+| `_flow_stats_reply_handler` — attack branch | `ALERTS.labels(attack=pred_label).inc()` |
+| `_flow_stats_reply_handler` — end of batch | stale-pair cleanup, `record_poll(...)` |
+
+The block that closes a batch:
+
+```python
+# Forget flow gauges whose flows expired in the data plane
+for stale_src, stale_dst in self._metered_pairs.get(datapath.id, set()) - metered_pairs:
+    ids_metrics.clear_flow_features(stale_src, stale_dst)
+self._metered_pairs[datapath.id] = metered_pairs
+
+ids_metrics.record_poll(
+    dpid=datapath.id,
+    duration_seconds=time.perf_counter() - batch_t0,
+    evaluated_flows=evaluated,
+    active_blocks=len(active_blocked_pairs),
+)
+```
+
+### 5.3 Scrape configuration
+
+```yaml
+global:
+  scrape_interval: 2s
+  evaluation_interval: 2s
+
+scrape_configs:
+  - job_name: sdn-ids-ryu
+    static_configs:
+      - targets: ["host.docker.internal:9101"]
+        labels:
+          component: ryu-controller
+          testbed: mininet-3switch
+```
+
+`host.docker.internal` is resolved to the Docker bridge gateway by `extra_hosts: ["host.docker.internal:host-gateway"]` in the compose file, so Prometheus (bridged) can reach the exporter bound on the host's `0.0.0.0:9101`.
+
+### 5.4 Grafana provisioning
+
+- Datasource: name `Prometheus`, **uid `prometheus`**, `access: proxy`, URL `http://prometheus:9090` (compose service DNS), `timeInterval: 2s`, default datasource.
+- Dashboard provider: folder `SDN IDS`, file provider reading `/var/lib/grafana/dashboards`, refresh `30s`, `allowUiUpdates: true`.
+- Dashboard: uid `sdn-ids-overview`, default range `now-15m`, auto-refresh `5s`, timezone `browser`.
+
+### 5.5 Dashboard panels
+
+| # | Panel | PromQL | Unit |
+| :-: | :-- | :-- | :-- |
+| 1 | Débit par flux — paquets/s | `sdn_ids_flow_feature{feature="packets_per_second"}` | pps |
+| 2 | Débit par flux — octets/s | `sdn_ids_flow_feature{feature="bytes_per_second"}` | Bps |
+| 3 | Classifications ML par seconde | `sum by (result) (rate(sdn_ids_predictions_total[$__rate_interval]))` | short |
+| 4 | Attaques confirmées par classe | `sum by (attack) (rate(sdn_ids_alerts_total[$__rate_interval]))` | short |
+| 5 | Blocages actifs | `sum(sdn_ids_active_blocks)` | short |
+| 6 | Règles DROP installées | `sum(sdn_ids_mitigations_total)` | short |
+| 7 | Flux inspectés (dernier poll) | `sum(sdn_ids_flows_evaluated)` | short |
+| 8 | Switches connectés | `sdn_ids_connected_switches` | short |
+| 9 | Latence d'inférence ML (p50 / p95) | `histogram_quantile(0.95 \| 0.50, sum by (le) (rate(sdn_ids_inference_latency_seconds_bucket[$__rate_interval])))` | s |
+| 10 | Temps de traitement d'un poll (p95) | `histogram_quantile(0.95, sum by (le) (rate(sdn_ids_poll_duration_seconds_bucket[$__rate_interval])))` | s |
+| 11 | Flux IPv4 inspectés par switch | `sdn_ids_flows_evaluated` | short |
+| 12 | Blocages actifs par switch | `sdn_ids_active_blocks` | short |
+
+Panels 1–2 use `legendFormat` `{{src_ip}} → {{dst_ip}}` so a series is readable without a Prometheus query.
+
+---
+
+## 6. End-to-end data flow (attack timeline)
+
+1. `att1` starts a SYN/UDP flood toward `srv1` (`10.0.0.5`).
+2. Switch `s1` reports the flow in the next `OFPFlowStatsReply` (≤ 3 s).
+3. The controller extracts packet/byte counters, duration, protocol, destination port, derives pps/bps, and publishes the 7-figure gauge set (`sdn_ids_flow_feature`).
+4. The same vector is passed to the RandomForest pipeline; the prediction increments `sdn_ids_predictions_total{result=...}` and observes `sdn_ids_inference_latency_seconds`.
+5. A non-`Normal` class (outside the `srv1` guard) increments `sdn_ids_alerts_total{attack=...}`, the DROP rule is installed and `sdn_ids_mitigations_total{switch=...}` increments.
+6. The next poll sees the `priority=100` entry, so `sdn_ids_active_blocks{switch=...}` becomes `1`; the DROP rule itself counts the dropped packets in flow stats until its 30 s idle timeout expires.
+7. Prometheus has scraped all of this within 2 s; Grafana (5 s refresh) shows the spike in panels 3–4, the counter in 6, the gauge in 5, and the per-switch breakdown in 12.
+
+---
+
+## 7. Verification evidence
+
+### 7.1 Screenshots
+
+![Grafana dashboard with live IDS telemetry](docs/screenshots/grafana-dashboard.png)
+
+**Figure 1 — Grafana dashboard over the real attack window (12:50 → 13:32).**
+Flow rates (panel 1/2) spike for `10.0.0.6 → 10.0.0.5` at **735 pps / 39.7 kB/s** while the benign pair `10.0.0.1 → 10.0.0.5` stays at 73 pps; classifications and confirmed alerts spike at the same instant; `Règles DROP installées = 6`, `Switches connectés = 3`, inference p50/p95 = 37.5/48.8 ms, poll p95 = 475 µs. The `Flux inspectés (dernier poll)` stat reads 0 because it reflects the *last* poll only, after the attack traffic stopped — by design.
+
+![Prometheus targets page showing the Ryu exporter UP](docs/screenshots/prometheus-targets.png)
+
+**Figure 2 — Prometheus target health.**
+`sdn-ids-ryu (1/1 up)`, endpoint `http://host.docker.internal:9101/metrics`, last scrape 1.7 s earlier, scrape duration **3.374 ms**, no errors. This is the proof that container → host pull works and that the exporter is responsive.
+
+![Prometheus table of alerts by attack class](docs/screenshots/prometheus-alerts-total.png)
+
+**Figure 3 — Confirmed detections in Prometheus.**
+`sum by (attack) (sdn_ids_alerts_total)` returns `DoS = 4` and `BruteForce = 2`, matching the mitigation count shown by Grafana for the same run.
+
+![Prometheus TSDB status showing series and label cardinality](docs/screenshots/prometheus-tsdb.png)
+
+**Figure 4 — Storage / cardinality.**
+TSDB head stats: **93 series**, 81 label pairs; `feature` has exactly **7** values (the model features), `src_ip` 3, `attack` 2; the largest family is `sdn_ids_flow_feature` with 21 series. Confirms normalization is bounded as designed.
+
+### 7.2 Functional checks already run
+
+| Check | Method | Result |
+| :-- | :-- | :-- |
+| Exporter starts inside Ryu | `timeout ./venv/bin/ryu-manager ryu_ids_controller.py` | log: `Prometheus metrics exporter listening on http://0.0.0.0:9101/metrics`; `curl :9101/metrics` returns HTTP 200 |
+| Counter/gauge updates | Fake `EventOFPFlowStatsReply` batches (normal flow, flood, 20-port scan) | `Normal/DoS` predictions, `Probe` alert, 2 mitigations, 2 active blocks |
+| Stale series removal | Second batch without the normal flow | its 7 series are gone; no leak |
+| Switch gauge | 3 fake `MAIN_DISPATCHER` events, then 1 dead | `3.0` → `2.0` |
+| Prometheus config | `docker exec sdn-ids-prometheus promtool check config ...` | `SUCCESS` |
+| Datasource | `GET /api/datasources/uid/prometheus/health` | `Successfully queried the Prometheus API` |
+| Dashboard provisioning | `GET /api/dashboards/uid/sdn-ids-overview` | dashboard found, 12 panels |
+| End-to-end | real Mininet run + attack (user session) | Figures 1–4 |
+
+### 7.3 Observed overhead
+
+| Measurement | Observed | Context |
+| :-- | :-- | :-- |
+| Scrape duration | 3.4 ms | per 2 s scrape, `up` latency included |
+| Poll handling (p95) | 475 µs | per 3 s `OFPFlowStatsReply` batch |
+| Inference (p50 / p95) | 37.5 / 48.8 ms | per inspected flow |
+| Stored series | 93 | 3 switches, during an attack with ~3 pairs metered |
+
+None of these are bottlenecks relative to the 3 s polling period; the exporter thread does not share the eventlet loop.
+
+---
+
+## 8. Operation
+
+### 8.1 Start / stop
+
 ```bash
+# controller (exporter comes with it)
 sudo ./venv/bin/ryu-manager ryu_ids_controller.py
-```
-Wait for confirmation in the console:
-```text
-Loaded IDS model from .../models/best_sdn_ids.joblib (classes=['BruteForce', 'DDoS', 'DoS', 'Normal', 'Probe'])
-SDNIDSController initialized (poll interval=3s, block priority=100, block idle_timeout=30s)
-```
 
-### 3. Launch the 3-Switch Topology (**Terminal 2**)
-```bash
-sudo python3 topology.py
-```
-Confirm all 3 switches (`s1`, `s2`, `s3`) connect in **Terminal 1**, then verify full baseline reachability in the Mininet CLI:
-```text
-mininet> pingall
-```
-Expected result: `*** Results: 0% dropped (30/30 received)`.
-
-### 4. Start Background Normal Traffic (**Terminal 2**)
-Start the target HTTP/MQTT server on `srv1` (`10.0.0.5`) and continuous benign traffic from `h1` (User LAN) and `iot2` (IoT Zone):
-
-```text
-mininet> srv1 ./venv/bin/python traffic_sim.py server &
-mininet> h1 ping -i 0.5 10.0.0.5 > /tmp/h1_ping.log 2>&1 &
-mininet> iot2 ping -i 0.5 10.0.0.5 > /tmp/iot2_ping.log 2>&1 &
-```
-*(You can also run benign HTTP/MQTT flows via `h1 ./venv/bin/python traffic_sim.py normal --mode http --target 10.0.0.5 &` and `iot1 ./venv/bin/python traffic_sim.py normal --mode mqtt-udp --target 10.0.0.5 &`.)*
-
-After ~5–8 seconds (`packet_count >= 10`), **Terminal 1** logs normal telemetry with zero false positives:
-```text
-[IDS MONITOR] dpid=0000000000000001 | Normal flows=4 | Active blocks=0
-[IDS MONITOR] dpid=0000000000000002 | Normal flows=2 | Active blocks=0
-[IDS MONITOR] dpid=0000000000000003 | Normal flows=2 | Active blocks=0
-```
-
----
-
-## Monitoring with Prometheus & Grafana
-
-The controller embeds a Prometheus exporter, so the monitoring stack needs no extra agent:
-
-> Full design, metric contract, verification evidence and screenshots: [`docs/technical-documentation.md`](docs/technical-documentation.md).
-
-```text
-ryu_ids_controller.py ──► :9101/metrics ──► Prometheus (:9090) ──► Grafana (:3000)
-```
-
-### 1. Start the monitoring stack
-```bash
+# observability stack
 docker compose -f monitoring/docker-compose.yml up -d
+docker compose -f monitoring/docker-compose.yml down      # keeps the volumes
 ```
-The compose file mounts `monitoring/prometheus/prometheus.yml` and the Grafana provisioning (datasource `Prometheus` + dashboard `SDN IDS — IoT Detection & Mitigation`). Prometheus scrapes `host.docker.internal:9101` every **2 s**, i.e. twice per controller poll, so each metric reflects the latest flow-stats batch.
 
-### 2. Open the UIs
-| Service | URL | Credentials |
-| :--- | :--- | :--- |
-| **Grafana** | <http://localhost:3000> | `admin` / `admin` (folder **SDN IDS**) |
-| **Prometheus** | <http://localhost:9090> | — (check *Status → Targets*: `sdn-ids-ryu` must be **UP**) |
+### 8.2 Configuration
 
-The target is `DOWN` until the Ryu controller is running; start it as described in **Step 2** of the deployment guide.
+| Variable | Default | Effect |
+| :-- | :-- | :-- |
+| `SDN_IDS_METRICS_ADDR` | `0.0.0.0` | Exporter bind address |
+| `SDN_IDS_METRICS_PORT` | `9101` | Exporter port |
 
-### Exported metrics
+Changing the port requires editing the target in `monitoring/prometheus/prometheus.yml`, then `curl -X POST http://localhost:9090/-/reload` (enabled by `--web.enable-lifecycle` in the compose command).
 
-| Metric | Type | Description |
-| :--- | :--- | :--- |
-| `sdn_ids_flow_feature{src_ip,dst_ip,feature}` | gauge | Latest value of each of the **7 model features** per flow pair (`packet_count`, `byte_count`, `duration_sec`, `packets_per_second`, `bytes_per_second`, `protocol`, `dst_port`). Series are removed when the flow expires. |
-| `sdn_ids_flows_evaluated{switch}` | gauge | IPv4 flows inspected in the last poll, per switch. |
-| `sdn_ids_poll_duration_seconds` | histogram | Time spent processing one `EventOFPFlowStatsReply` batch. |
-| `sdn_ids_predictions_total{result}` | counter | Per-flow classifications by class (`Normal`, `DoS`, `DDoS`, `Probe`, `BruteForce`). |
-| `sdn_ids_alerts_total{attack}` | counter | Confirmed attacks that triggered a mitigation. |
-| `sdn_ids_inference_latency_seconds` | histogram | Latency of a single `model.predict()` call. |
-| `sdn_ids_protected_server_skips_total` | counter | `srv1` reply flows deliberately not blocked (false-positive guard). |
-| `sdn_ids_mitigations_total{switch}` | counter | `priority=100` DROP rules installed. |
-| `sdn_ids_active_blocks{switch}` | gauge | `(ipv4_src, ipv4_dst)` pairs currently blocked per switch. |
-| `sdn_ids_connected_switches` | gauge | Datapaths registered with the controller (3 when the topology is up). |
+Prometheus itself keeps 7 days (`--storage.tsdb.retention.time=7d`) in the `prometheus-data` volume; Grafana state lives in `grafana-data`.
 
-### Dashboard
+### 8.3 Health checks
 
-| Panel | Query |
-| :--- | :--- |
-| Débit par flux — paquets/s, octets/s | `sdn_ids_flow_feature{feature="packets_per_second"}` / `"bytes_per_second"` |
-| Classifications ML par seconde | `sum by (result) (rate(sdn_ids_predictions_total[$__rate_interval]))` |
-| Attaques confirmées par classe | `sum by (attack) (rate(sdn_ids_alerts_total[$__rate_interval]))` |
-| Blocages actifs / règles DROP / flux / switches | `sum(sdn_ids_active_blocks)`, `sum(sdn_ids_mitigations_total)`, `sum(sdn_ids_flows_evaluated)`, `sdn_ids_connected_switches` |
-| Latence d'inférence (p50/p95) | `histogram_quantile(0.95, sum by (le) (rate(sdn_ids_inference_latency_seconds_bucket[$__rate_interval])))` |
-| Temps de traitement d'un poll (p95) | `histogram_quantile(0.95, sum by (le) (rate(sdn_ids_poll_duration_seconds_bucket[$__rate_interval])))` |
-| Flux inspectés / blocages par switch | `sdn_ids_flows_evaluated`, `sdn_ids_active_blocks` |
-
-While an attack scenario runs, the corresponding class line rises in **Classifications ML**, `sdn_ids_alerts_total` increments once, and **Blocages actifs** goes to `1` (or more for multi-source DDoS) on the switch that installed the DROP rule.
-
-### Configuration
-
-| Variable | Default | Purpose |
-| :--- | :--- | :--- |
-| `SDN_IDS_METRICS_ADDR` | `0.0.0.0` | Exporter bind address (must stay reachable from the containers). |
-| `SDN_IDS_METRICS_PORT` | `9101` | Exporter port (`8000` is already used by the `traffic_sim.py` HTTP server). |
-
-If you change the port, update the target in `monitoring/prometheus/prometheus.yml` and reload:
 ```bash
-curl -X POST http://localhost:9090/-/reload
+curl -s localhost:9101/metrics | grep -c '^sdn_ids_'          # exporter alive
+curl -s localhost:9090/api/v1/targets | grep -o '"health":"[a-z]*"'   # "up"
+curl -s -u admin:admin localhost:3000/api/health              # database ok
+docker exec sdn-ids-prometheus promtool check config /etc/prometheus/prometheus.yml
 ```
 
 ---
 
-## Attack & Mitigation Testing Playbook
+## 9. Failure modes
 
-Wait 30 seconds between tests (or clear rules) if reusing the same `(src, dst)` pair so previous `idle_timeout=30s` drop rules expire naturally.
-
-### Scenario 1 — Cross-Zone IoT UDP/MQTT Flood (`att1` → `iot1` on Port `1883`)
-Simulates a compromised host on the User LAN (`s2`) flooding an IoT sensor in the IoT Zone (`s3`) across the core (`s1`):
-```text
-mininet> att1 ./venv/bin/python traffic_sim.py attack --type udp-flood --target 10.0.0.3 --port 1883 --duration 15
-```
-*(Or directly with `hping3`: `mininet> att1 hping3 --udp -p 1883 -i u2500 -c 4000 10.0.0.3`.)*
-
-### Scenario 2 — ICMP Volumetric Flood (`att1` → `srv1`)
-```text
-mininet> att1 ./venv/bin/python traffic_sim.py attack --type icmp-flood --target 10.0.0.5 --duration 15
-```
-
-### Scenario 3 — Multi-Source DDoS (`att1` + `h2` → `srv1`)
-Launches coordinated volumetric floods from both `att1` (`10.0.0.6`) and `h2` (`10.0.0.2`) toward `srv1` (`10.0.0.5`):
-```text
-mininet> att1 ./venv/bin/python traffic_sim.py attack --type syn-flood --target 10.0.0.5 --duration 15 &
-mininet> h2 ./venv/bin/python traffic_sim.py attack --type udp-flood --target 10.0.0.5 --duration 15
-```
-
-### Scenario 4 — Stealth SYN Port Scan (`Probe` via Unique Port Aggregation)
-Runs a low-packet TCP SYN scan across ports `1–1024`; caught in `< 1 ms` once `>= 15` distinct destination ports appear for `(10.0.0.6, 10.0.0.5)`:
-```text
-mininet> att1 nmap -sS -T3 -p 1-1024 --max-rate 150 10.0.0.5
-```
-*(Or via the simulator: `mininet> att1 ./venv/bin/python traffic_sim.py attack --type port-scan --target 10.0.0.5 --duration 20`.)*
-
-### Live Data-Plane Verification (**Terminal 3** + **Terminal 2**)
-
-1. **Inspect OpenFlow 1.3 mitigation rules on edge switch `s2` (and `s1`/`s3`) in Terminal 3:**
-   ```bash
-   sudo ovs-ofctl -O OpenFlow13 dump-flows s2 | grep drop
-   ```
-   Expected output (pair-specific `priority=100` drop entry with incrementing `n_packets`):
-   ```text
-   cookie=0x0, duration=..., table=0, n_packets=..., n_bytes=..., idle_timeout=30, priority=100,ip,nw_src=10.0.0.6,nw_dst=10.0.0.5 actions=drop
-   ```
-
-2. **Verify selective host isolation in Terminal 2 (`mininet>`):**
-   ```text
-   mininet> att1 ping -c 3 10.0.0.5   # 100% packet loss (mitigated)
-   mininet> h1 ping -c 3 10.0.0.5     # 0% packet loss (unaffected)
-   mininet> iot1 ping -c 3 10.0.0.5   # 0% packet loss (unaffected)
-   ```
-   After `att1` remains silent for **30 seconds**, the `idle_timeout=30` rule expires automatically and connectivity restores.
-
-### Clean Teardown
-1. In **Terminal 2** (`mininet>`), stop background host jobs and exit Mininet:
-   ```text
-   mininet> sh pkill -f traffic_sim.py || true
-   mininet> exit
-   ```
-2. In **Terminal 1**, press `Ctrl+C` to stop `ryu-manager`.
-3. Clean up any residual OVS bridges or virtual interfaces:
-   ```bash
-   sudo mn -c
-   ```
-4. Stop the monitoring stack (dashboards and configuration are kept in Docker volumes):
-   ```bash
-   docker compose -f monitoring/docker-compose.yml down
-   ```
+| Symptom | Likely cause | Fix |
+| :-- | :-- | :-- |
+| Target `DOWN`, `connection refused` | Ryu controller not running / exporter crashed | start controller; check log for the exporter line |
+| Target `DOWN`, `no route to host` | exporter bound to `127.0.0.1` | keep `SDN_IDS_METRICS_ADDR=0.0.0.0`; ensure port 9101 is not blocked |
+| Target up, all dashboards empty | no qualifying traffic (IPv4 TCP/UDP, ≥ 10 packets) or controller has no datapaths | run the playbook; check `sdn_ids_connected_switches` |
+| `connected_switches` stays 0 | switches not attached / stale OVS state | `sudo mn -c`, restart topology |
+| `active_blocks` stuck at 1 | DROP rule still alive (idle 30 s) or traffic keeps matching it | wait 30 s after traffic stops, or `sudo mn -c` |
+| Dashboard "No data" but Prometheus has data | dashboard time range excludes the run | widen to last 15 min / last 1 h |
+| `/alerts` page empty | no alerting rules are shipped by design | use panels or add rule files (§10) |
 
 ---
 
-## Verified Evaluation Results
+## 10. Appendix — file inventory
 
-### Offline ML Benchmark (`train_model.py` — 80/20 Stratified Split, 15,000 Flows)
+| File | Lines | Purpose |
+| :-- | --: | :-- |
+| `metrics_exporter.py` | 177 | Registry, metric contract, WSGI endpoint, cleanup helpers |
+| `ryu_ids_controller.py` | 497 | Detection logic (+54 lines of instrumentation) |
+| `monitoring/docker-compose.yml` | 47 | Prometheus + Grafana stack, volumes, `host-gateway` |
+| `monitoring/prometheus/prometheus.yml` | 12 | Scrape job and labels |
+| `monitoring/grafana/provisioning/datasources/prometheus.yml` | 11 | Datasource `prometheus` |
+| `monitoring/grafana/provisioning/dashboards/dashboards.yml` | 13 | File-based dashboard provider, folder `SDN IDS` |
+| `monitoring/grafana/dashboards/sdn-ids.json` | 330 | 12-panel dashboard, uid `sdn-ids-overview` |
+| `requirements.txt` | +3 | `prometheus-client==0.21.1` |
+| `README.md` | +89 | Operator-facing usage, metric table, PromQL reference |
 
-| Classifier | Accuracy | Macro Precision | Macro Recall | Macro F1-Score | Train Time |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **Random Forest (Selected)** | **99.97%** | **99.98%** | **99.96%** | **99.97%** | 0.72 s |
-| Decision Tree | 99.90% | 99.89% | 99.92% | 99.91% | 0.03 s |
-| KNN (`StandardScaler`) | 97.00% | 97.23% | 96.97% | 97.09% | 0.01 s |
-| SVM (`StandardScaler`, RBF) | 95.70% | 96.41% | 95.21% | 95.61% | 0.84 s |
+### Reproduction of the figures
 
-### Live SDN Detection & Auto-Mitigation Results
-
-| Test Scenario | Traffic Path | Detection Mechanism | Predicted Class | Measured Detection Latency | Auto-Mitigation Rule | Selective Isolation Result |
-| :--- | :--- | :--- | :--- | :---: | :--- | :--- |
-| **Baseline Benign Traffic** | `h1` / `iot1` / `iot2` → `srv1` | Random Forest ML | `Normal` | ~27–45 ms | None (`[IDS MONITOR]`) | **0% packet loss** (0 false positives) |
-| **Cross-Zone IoT UDP/MQTT Flood** | `att1` (`s2`) → `iot1` (`s3`) `:1883` | Random Forest ML | `DoS` / `DDoS` | **~27–47 ms** | `priority=100` DROP `(10.0.0.6 → 10.0.0.3)`, `idle_timeout=30s` | `att1` **100% dropped**; `h1`/`iot2` **0% loss** |
-| **ICMP Volumetric Flood** | `att1` (`s2`) → `srv1` (`s1`) | Random Forest ML | `DoS` | **~27–47 ms** | `priority=100` DROP `(10.0.0.6 → 10.0.0.5)`, `idle_timeout=30s` | `att1` **100% dropped**; `h1`/`iot1` **0% loss** |
-| **Multi-Source DDoS** | `att1` + `h2` (`s2`) → `srv1` (`s1`) | Random Forest ML | `DoS` / `DDoS` | **~27–47 ms** | Pair-specific `priority=100` DROPs for both `(10.0.0.6 → 10.0.0.5)` & `(10.0.0.2 → 10.0.0.5)` | Both attackers **100% dropped**; `h1`/`iot1` **0% loss** |
-| **Stealth SYN Port Scan (`nmap -sS`)** | `att1` (`s2`) → `srv1` (`s1`) `:1–1024` | Unique Port Aggregation (`>= 15` ports) | `Probe` | **< 1 ms** | `priority=100` DROP `(10.0.0.6 → 10.0.0.5)`, `idle_timeout=30s` | `att1` **100% dropped**; `srv1` protected from self-block |
-
-### collaborators: Louay Njah and Skander Hadrich
+The screenshots come from the live run of 24 December 2026 (12:50–13:32), captured with headless Chromium against the same stack, dashboard opened read-only with an explicit `from`/`to` covering the attack window.
