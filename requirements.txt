@@ -10,3 +10,6 @@ joblib==1.5.3
 numpy==2.0.2
 pandas==2.3.3
 scipy==1.13.1
+
+# Monitoring: Prometheus exporter embedded in the Ryu controller
+prometheus-client==0.21.1

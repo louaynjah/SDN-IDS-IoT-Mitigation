@@ -13,6 +13,9 @@ Features:
   malicious `(ipv4_src, ipv4_dst)` pair while legitimate hosts continue
   communicating uninterrupted.
 
+Prometheus telemetry (see metrics_exporter.py) is served on
+http://0.0.0.0:9101/metrics while the controller runs.
+
 Run with:
     sudo ./venv/bin/ryu-manager ryu_ids_controller.py
 """
@@ -37,6 +40,8 @@ from ryu.controller.handler import (
 from ryu.lib import hub
 from ryu.lib.packet import ethernet, ether_types, ipv4, packet, tcp, udp
 from ryu.ofproto import ofproto_v1_3
+
+import metrics_exporter as ids_metrics
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -69,6 +74,9 @@ class SDNIDSController(app_manager.RyuApp):
         self.label_encoder = None
         self._load_ml_artifacts()
 
+        # (ipv4_src, ipv4_dst) pairs currently published as Prometheus flow gauges, per dpid
+        self._metered_pairs: Dict[int, Set[Tuple[str, str]]] = {}
+
         self._running = True
         self.monitor_thread = hub.spawn(self._monitor)
         self.logger.info(
@@ -77,6 +85,9 @@ class SDNIDSController(app_manager.RyuApp):
             self.MITIGATION_PRIORITY,
             self.MITIGATION_IDLE_TIMEOUT,
         )
+
+        metrics_addr, metrics_port = ids_metrics.start_exporter()
+        self.logger.info("Prometheus metrics exporter listening on http://%s:%d/metrics", metrics_addr, metrics_port)
 
     def _load_ml_artifacts(self) -> None:
         """Load the trained scikit-learn pipeline and label encoder."""
@@ -118,6 +129,7 @@ class SDNIDSController(app_manager.RyuApp):
             if datapath.id in self.datapaths:
                 self.logger.info("Unregistering datapath %016x.", datapath.id)
                 del self.datapaths[datapath.id]
+        ids_metrics.CONNECTED_SWITCHES.set(len(self.datapaths))
 
     def add_flow(
         self,
@@ -172,6 +184,7 @@ class SDNIDSController(app_manager.RyuApp):
             instructions=[],
         )
         datapath.send_msg(mod)
+        ids_metrics.MITIGATIONS.labels(switch=ids_metrics.switch_label(datapath.id)).inc()
         self.logger.warning(
             "[MITIGATION] Installed DROP rule on dpid=%016x | ipv4_src=%s -> ipv4_dst=%s | "
             "priority=%d | idle_timeout=%ds",
@@ -299,6 +312,7 @@ class SDNIDSController(app_manager.RyuApp):
         """Extract 7 features per active IPv4 flow, run ML inference, and auto-block attacks."""
         body = ev.msg.body
         datapath = ev.msg.datapath
+        batch_t0 = time.perf_counter()
 
         # Identify (ipv4_src, ipv4_dst) pairs already mitigated on this switch (priority >= 100)
         active_blocked_pairs: Set[Tuple[str, str]] = set()
@@ -336,6 +350,7 @@ class SDNIDSController(app_manager.RyuApp):
         for (src_str, dst_str), ports in dst_ports_by_pair.items():
             if len(ports) >= self.PROBE_UNIQUE_PORTS_THRESHOLD and (src_str, dst_str) not in active_blocked_pairs:
                 scan_latency_ms = (time.perf_counter() - scan_t0) * 1000.0
+                ids_metrics.ALERTS.labels(attack="Probe").inc()
                 self.logger.warning(
                     "[IDS ALERT] Attack=Probe | src=%s -> dst=%s | unique_ports=%d | latency=%.3f ms",
                     src_str,
@@ -347,6 +362,8 @@ class SDNIDSController(app_manager.RyuApp):
                 active_blocked_pairs.add((src_str, dst_str))
 
         normal_count = 0
+        evaluated = 0
+        metered_pairs: Set[Tuple[str, str]] = set()
         for stat in body:
             # Skip table-miss (priority == 0) and mitigation drop rules (priority >= 100)
             if stat.priority == 0 or stat.priority >= self.MITIGATION_PRIORITY:
@@ -361,7 +378,9 @@ class SDNIDSController(app_manager.RyuApp):
             if not src_ip or not dst_ip or protocol is None or stat.packet_count < self.MIN_PACKETS_FOR_INFERENCE:
                 continue
 
-            flow_pair = (str(src_ip), str(dst_ip))
+            src_str = str(src_ip)
+            dst_str = str(dst_ip)
+            flow_pair = (src_str, dst_str)
 
             # Avoid re-alerting on stale priority=1 flows for an already-blocked pair
             if flow_pair in active_blocked_pairs:
@@ -373,6 +392,23 @@ class SDNIDSController(app_manager.RyuApp):
             byte_count = float(stat.byte_count)
             packets_per_sec = packet_count / duration
             bytes_per_sec = byte_count / duration
+
+            # Publish the collected telemetry (the model's 7 input features) for Grafana
+            evaluated += 1
+            metered_pairs.add(flow_pair)
+            ids_metrics.record_flow_features(
+                src_str,
+                dst_str,
+                {
+                    "packet_count": packet_count,
+                    "byte_count": byte_count,
+                    "duration_sec": duration,
+                    "packets_per_second": packets_per_sec,
+                    "bytes_per_second": bytes_per_sec,
+                    "protocol": float(protocol),
+                    "dst_port": float(dst_port),
+                },
+            )
 
             # Exact 7-feature vector matching train_model.py FEATURE_COLUMNS:
             # ["packet_count", "byte_count", "duration_sec", "packets_per_sec",
@@ -396,6 +432,8 @@ class SDNIDSController(app_manager.RyuApp):
             pred_idx = self.model.predict(features)[0]
             pred_label = str(self.label_encoder.inverse_transform([pred_idx])[0])
             latency_ms = (time.perf_counter() - t0) * 1000.0
+            ids_metrics.INFERENCE_LATENCY.observe(latency_ms / 1000.0)
+            ids_metrics.PREDICTIONS.labels(result=pred_label).inc()
 
             if pred_label == "Normal":
                 normal_count += 1
@@ -407,6 +445,7 @@ class SDNIDSController(app_manager.RyuApp):
                 str(src_ip) in self.PROTECTED_SERVER_IPS
                 and packets_per_sec <= self.SERVER_FLOOD_PPS_THRESHOLD
             ):
+                ids_metrics.PROTECTED_SERVER_SKIPS.inc()
                 self.logger.info(
                     "[IDS SKIP] Protected server %s -> %s classified as %s (pkts=%d, pps=%.1f <= %.1f); "
                     "not blocking.",
@@ -419,6 +458,7 @@ class SDNIDSController(app_manager.RyuApp):
                 )
                 continue
 
+            ids_metrics.ALERTS.labels(attack=pred_label).inc()
             self.logger.warning(
                 "[IDS ALERT] Attack=%s | src=%s -> dst=%s | proto=%s dst_port=%s | "
                 "pkts=%d bytes=%d pps=%.1f bps=%.1f | latency=%.3f ms",
@@ -443,3 +483,15 @@ class SDNIDSController(app_manager.RyuApp):
                 normal_count,
                 len(active_blocked_pairs),
             )
+
+        # Forget flow gauges whose flows expired in the data plane
+        for stale_src, stale_dst in self._metered_pairs.get(datapath.id, set()) - metered_pairs:
+            ids_metrics.clear_flow_features(stale_src, stale_dst)
+        self._metered_pairs[datapath.id] = metered_pairs
+
+        ids_metrics.record_poll(
+            dpid=datapath.id,
+            duration_seconds=time.perf_counter() - batch_t0,
+            evaluated_flows=evaluated,
+            active_blocks=len(active_blocked_pairs),
+        )

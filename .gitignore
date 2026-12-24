@@ -1,6 +1,8 @@
-# Virtual environments
+# Virtual environments and local setup tooling
 venv/
 .venv/
+.tools/
+.uvpython/
 
 # Python bytecode & caches
 __pycache__/

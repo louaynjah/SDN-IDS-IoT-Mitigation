@@ -1,0 +1,12 @@
+global:
+  scrape_interval: 2s
+  evaluation_interval: 2s
+
+scrape_configs:
+  # Metrics exporter embedded in ryu_ids_controller.py (metrics_exporter.py)
+  - job_name: sdn-ids-ryu
+    static_configs:
+      - targets: ["host.docker.internal:9101"]
+        labels:
+          component: ryu-controller
+          testbed: mininet-3switch
