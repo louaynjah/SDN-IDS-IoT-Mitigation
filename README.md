@@ -183,6 +183,8 @@ After ~5–8 seconds (`packet_count >= 10`), **Terminal 1** logs normal telemetr
 
 The controller embeds a Prometheus exporter, so the monitoring stack needs no extra agent:
 
+> Full design, metric contract, verification evidence and screenshots: [`docs/technical-documentation.md`](docs/technical-documentation.md).
+
 ```text
 ryu_ids_controller.py ──► :9101/metrics ──► Prometheus (:9090) ──► Grafana (:3000)
 ```
